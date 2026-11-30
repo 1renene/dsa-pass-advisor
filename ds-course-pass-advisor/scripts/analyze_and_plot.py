@@ -45,12 +45,41 @@ def calc_lc_score(lc_input, is_count=False):
     return min(100.0, max(0.0, val))
 
 
+def estimate_hw_from_exams(scores: dict, base: dict) -> float | None:
+    """
+    當學生未知作業成績時，依據已知考試成績（q1, mid, q2）與選填出席率，
+    參照往年作業與考試／出席之關聯推估整體作業表現（0~100 分制）。
+    """
+    w = base["weights"]
+    cfg = base["hw_imputation"]
+    exam_keys = ["q1", "mid", "q2"]
+    exam_num = 0.0
+    exam_den = 0.0
+    for k in exam_keys:
+        if scores.get(k) is not None:
+            exam_num += float(scores[k]) * w[k]
+            exam_den += w[k]
+
+    if exam_den == 0.0:
+        return None
+
+    exam_avg = exam_num / exam_den
+    hw_est = cfg["base_intercept"] + cfg["exam_slope"] * exam_avg
+
+    if scores.get("att") is not None:
+        att_ratio = float(scores["att"]) / w["att_max"]
+        hw_est += (att_ratio - cfg["att_baseline_ratio"]) * cfg["att_slope"]
+
+    return round(max(cfg["min_score"], min(cfg["max_score"], hw_est)), 1)
+
+
 def evaluate_student(
     scores: dict,
     baseline_path: str | Path = DEFAULT_BASELINE,
     output_img: str = "student_position.png",
     att_is_count: bool = False,
     lc_is_count: bool = False,
+    impute_hw: bool = True,
 ):
     with open(baseline_path, "r", encoding="utf-8") as f:
         base = json.load(f)
@@ -66,10 +95,10 @@ def evaluate_student(
     if normalized_scores.get("lc") is not None and lc_is_count:
         normalized_scores["lc"] = calc_lc_score(normalized_scores["lc"], is_count=True)
 
-    # 1. 判定目前所處最新階段
-    if any(normalized_scores.get(k) is not None for k in ["hw5", "lc", "att"]):
+    # 1. 判定目前所處最新階段（先依實際已知項目判定；att 僅作為輔助，不單獨跳升至 Stage 3）
+    if any(normalized_scores.get(k) is not None for k in ["hw4", "lc"]):
         curr_stage = "Stage 3"
-    elif any(normalized_scores.get(k) is not None for k in ["q2", "hw3", "hw4"]):
+    elif any(normalized_scores.get(k) is not None for k in ["q2", "hw3"]):
         curr_stage = "Stage 2"
     elif normalized_scores.get("mid") is not None:
         curr_stage = "Stage 1"
@@ -79,11 +108,42 @@ def evaluate_student(
     stage_order = ["Stage 0", "Stage 1", "Stage 2", "Stage 3"]
     curr_idx = stage_order.index(curr_stage)
 
-    # 2. 計算各階段累積加權分（若該階段部分項目尚未公布，依已公布項目比例換算等效分）
+    # 2. 處理作業整體表現（hw1~hw4 視為整體 27%，支援直接給 hw 整體平均或由考試回推）
+    hw_keys = ["hw1", "hw2", "hw3", "hw4"]
+    has_individual_hw = any(normalized_scores.get(k) is not None for k in hw_keys)
+    has_overall_hw = normalized_scores.get("hw") is not None
+
+    hw_imputed = False
+    hw_overall_score = None
+    hw_imputation_note = None
+
+    if has_individual_hw:
+        hw_num = sum(float(normalized_scores[k]) * w[k] for k in hw_keys if normalized_scores.get(k) is not None)
+        hw_den = sum(w[k] for k in hw_keys if normalized_scores.get(k) is not None)
+        hw_overall_score = round(hw_num / hw_den, 1)
+    elif has_overall_hw:
+        hw_overall_score = round(float(normalized_scores["hw"]), 1)
+        for k in stages_cfg[curr_stage]["items"]:
+            if k in hw_keys:
+                normalized_scores[k] = hw_overall_score
+    elif impute_hw:
+        est_hw = estimate_hw_from_exams(normalized_scores, base)
+        if est_hw is not None:
+            hw_imputed = True
+            hw_overall_score = est_hw
+            # 僅回填目前階段以前（含）的作業項目，用以推估目前累積表現
+            for k in stages_cfg[curr_stage]["items"]:
+                if k in hw_keys:
+                    normalized_scores[k] = est_hw
+            hw_imputation_note = (
+                f"未輸入作業成績，已依目前考試成績與往年同儕關聯推估整體作業表現約 {est_hw:.1f} 分"
+            )
+
+    # 3. 計算各階段累積加權分（若該階段部分項目尚未公布，依已公布項目比例換算至歷史基準滿分）
     item_weights = {
         "hw1": w["hw1"], "hw2": w["hw2"], "q1": w["q1"], "mid": w["mid"],
         "q2": w["q2"], "hw3": w["hw3"], "hw4": w["hw4"],
-        "hw5": w["hw5"], "lc": w["lc"], "att": 0.04,
+        "lc": w["lc"], "att": 0.04,
     }
 
     trajectory_x = []
@@ -91,6 +151,7 @@ def evaluate_student(
     actual_earned = 0.0
     settled_weight = 0.0
     effective_stage_pts = 0.0
+    known_only_earned = 0.0
 
     for idx in range(curr_idx + 1):
         st_name = stage_order[idx]
@@ -99,26 +160,28 @@ def evaluate_student(
 
         earned_sub = 0.0
         weight_sub = 0.0
+        known_sub = 0.0
         for it in st_items:
             val = normalized_scores.get(it)
             if val is not None:
-                if it == "att":
-                    earned_sub += float(val)  # att 已換算為 0~4 分
-                else:
-                    earned_sub += float(val) * item_weights[it]
+                pts = float(val) if it == "att" else float(val) * item_weights[it]
+                earned_sub += pts
                 weight_sub += item_weights[it] * 100.0
+                if not (hw_imputed and it in hw_keys):
+                    known_sub += pts
 
-        # 等效縮放至該階段滿分（處理同階段僅部分項目已公布的情況）
+        # 等效縮放至該階段歷史滿分（維持與基準迴歸係數同尺度）
         scaled_pts = (earned_sub / weight_sub * st_max) if weight_sub > 0 else 0.0
         trajectory_x.append(idx)
         trajectory_y.append(round(scaled_pts, 2))
 
         if idx == curr_idx:
             actual_earned = round(earned_sub, 2)
+            known_only_earned = round(known_sub, 2)
             settled_weight = round(weight_sub, 1)
             effective_stage_pts = round(scaled_pts, 2)
 
-    # 3. 計算通過期望值 P(Pass)
+    # 4. 計算通過期望值 P(Pass)
     st_info = stages_cfg[curr_stage]
     if actual_earned >= 59.5:
         pass_prob = 0.99
@@ -137,11 +200,11 @@ def evaluate_student(
         status_light = "🔴 高風險退選警告"
         action_advice = "⚠️ 預估通過機率低於 30%，建議在期末考退選截止日前評估辦理退選"
 
-    # 4. 反推後續尚未結算項目的安全保底目標（目標總分 >= 59.5）
+    # 5. 反推後續尚未結算項目的安全保底目標（目標總分 >= 59.5）
     remaining_items = [k for k in item_weights if normalized_scores.get(k) is None] + ["fin"]
     needed_pts = max(0.0, 59.5 - actual_earned)
 
-    # 5. 繪製雙面板落點對照圖
+    # 6. 繪製雙面板落點對照圖
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.5), gridspec_kw={"width_ratios": [1.3, 1]})
     fig.patch.set_facecolor("white")
 
@@ -162,6 +225,11 @@ def evaluate_student(
     ax1.plot(x, f50, marker="s", linestyle="--", color="#757575", linewidth=1.8, label="往年未及格組中位數")
     ax1.plot(x, drop_line, marker="^", linestyle=":", color="#c62828", linewidth=2.2, label="退選警戒線 (通過期望值 < 30%)")
 
+    traj_label = f"你的累積軌跡 ({curr_stage} = {effective_stage_pts:.1f}分"
+    if hw_imputed:
+        traj_label += "，含作業推估"
+    traj_label += ")"
+
     ax1.plot(
         trajectory_x,
         trajectory_y,
@@ -170,7 +238,7 @@ def evaluate_student(
         color="#ef6c00",
         linewidth=3.0,
         zorder=10,
-        label=f"你的累積軌跡 ({curr_stage} = {effective_stage_pts:.1f}分)",
+        label=traj_label,
     )
     for xi, yi in zip(trajectory_x, trajectory_y):
         ax1.annotate(
@@ -186,7 +254,7 @@ def evaluate_student(
 
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, fontsize=9.5)
-    ax1.set_ylabel("累積加權總分（分）", fontsize=11)
+    ax1.set_ylabel("等效累積加權總分（分）", fontsize=11)
     ax1.set_title("① 全學期累積分數軌跡與紅綠燈風險區間", fontsize=12, fontweight="bold", pad=12)
     ax1.set_ylim(0, 82)
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
@@ -236,7 +304,7 @@ def evaluate_student(
 
     ax2.set_yticks([0, 1])
     ax2.set_yticklabels(["往年未及格組", "往年及格組"], fontsize=10.5)
-    ax2.set_xlabel(f"{curr_stage} 累積加權分（滿分 {int(st_info['max_pts'])} 分）", fontsize=10.5)
+    ax2.set_xlabel(f"{curr_stage} 等效累積加權分（基準滿分 {int(st_info['max_pts'])} 分）", fontsize=10.5)
     ax2.set_title(f"② 目前階段（{curr_stage}）往年同儕落點對照", fontsize=12, fontweight="bold", pad=12)
     ax2.set_xlim(0, x_max)
     ax2.set_ylim(-0.45, 1.55)
@@ -250,8 +318,12 @@ def evaluate_student(
     return {
         "stage": st_info["short_name"],
         "actual_earned": actual_earned,
+        "known_only_earned": known_only_earned,
         "settled_weight": settled_weight,
         "effective_stage_pts": effective_stage_pts,
+        "hw_overall_score": hw_overall_score,
+        "hw_imputed": hw_imputed,
+        "hw_imputation_note": hw_imputation_note,
         "pass_pr50": st_info["pass_pr50"],
         "pass_probability_pct": pass_pct,
         "status_light": status_light,
@@ -268,12 +340,13 @@ if __name__ == "__main__":
         "--scores",
         type=str,
         required=True,
-        help='JSON string of scores, e.g. \'{"hw1":90,"hw2":85,"q1":70,"mid":55}\'',
+        help='JSON string of scores, e.g. \'{"hw1":90,"hw2":85,"q1":70,"mid":55}\' or \'{"q1":70,"mid":55}\'',
     )
     parser.add_argument("--baseline", type=str, default=str(DEFAULT_BASELINE))
     parser.add_argument("--out", type=str, default="student_position.png")
     parser.add_argument("--att-is-count", action="store_true", help="Treat att value as attendance count (0~16)")
     parser.add_argument("--lc-is-count", action="store_true", help="Treat lc value as solved problem count (0~5+)")
+    parser.add_argument("--no-impute-hw", action="store_true", help="Disable HW score imputation when HW is missing")
     args = parser.parse_args()
 
     res = evaluate_student(
@@ -282,5 +355,6 @@ if __name__ == "__main__":
         args.out,
         att_is_count=args.att_is_count,
         lc_is_count=args.lc_is_count,
+        impute_hw=not args.no_impute_hw,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
