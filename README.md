@@ -1,5 +1,3 @@
-[README.md](https://github.com/user-attachments/files/35631933/README.md)
-
 # 《資料結構與演算法》修課通過率顧問（`ds-course-pass-advisor`）
 
 > 適用於 **Google Antigravity Skills** 與 **Claude Skills** 的修課通過率診斷與退選決策顧問 Skill。
@@ -49,8 +47,10 @@ ds-course-pass-advisor/
 ## 使用方式與觸發範例
 
 ### 1. 透過 AI 對話觸發
-- **模式 A（有個人成績輸入）**：
-  > 「我這學期資結 HW1 拿 90、HW2 85、小考 1 70、期中考 55，這樣會過嗎？」
+- **模式 A（有個人成績輸入 — 含作業成績）**：
+  > 「我這學期資結作業平均大概 85、小考 1 70、期中考 55，這樣會過嗎？」
+- **模式 A（未知作業成績 — 僅知小考／期中與出席，自動推估作業表現）**：
+  > 「我不知道作業拿幾分，只知道小考 1 65、期中考 52，出席 15 次，這樣有機會過嗎？」
 - **模式 B（查詢全學期門檻／退選標準）**：
   > 「請問資料結構與演算法這門課，期中後大概要累積幾分才安全？什麼時候建議退選？」
 - **不觸發情境（排除邊界）**：
@@ -58,15 +58,22 @@ ds-course-pass-advisor/
 
 ### 2. 單獨測試計算與繪圖腳本
 ```bash
+# 含作業整體平均
 python3 scripts/analyze_and_plot.py \
-  --scores '{"hw1":90,"hw2":85,"q1":70,"mid":55}' \
+  --scores '{"hw":85,"q1":70,"mid":55}' \
+  --out student_position.png
+
+# 未知作業成績（自動依考試與出席關聯推估作業表現）
+python3 scripts/analyze_and_plot.py \
+  --scores '{"q1":65,"mid":52,"att":15}' \
+  --att-is-count \
   --out student_position.png
 ```
 
 若 `att` 傳入出席次數（`0~16`）或 `lc` 傳入完成題數（`0~5+`），可加上對應旗標：
 ```bash
 python3 scripts/analyze_and_plot.py \
-  --scores '{"hw1":90,"hw2":85,"q1":70,"mid":65,"q2":72,"hw3":88,"hw4":90,"hw5":85,"lc":5,"att":15}' \
+  --scores '{"hw1":90,"hw2":85,"q1":70,"mid":65,"q2":72,"hw3":88,"hw4":90,"lc":5,"att":15}' \
   --att-is-count --lc-is-count \
   --out student_position.png
 ```
